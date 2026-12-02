@@ -6,14 +6,14 @@
 - `/dsh status <任务号>` 查询
 - `/dsh cancel <任务号>` 请求取消当前由该委派发起的运行
 
-未点名工作区的任务在测试工作区的独立任务子目录中新建一条桌面会话；主人点名已有工作区时，DSH 车道直接在该工作区根目录新建会话。会话标题为「小易委派」加任务号前八位。QQ 首先用小易的人格播报执行情况（能否执行、已接单排队或已开始执行）和任务号，再在结果回来时用人格播报；结果较长时保留原始正文，避免技术细节被改写。任务需要批准或回答问题时，在桌面处理。QQ 消息去重和任务状态存在测试进程内，任务结果保留一小时。宿主重启后，可从桌面会话查看已存内容。
+未点名工作区的任务统一落在 `DSH_HOME/owner-dsh-bridge/委派任务区`，整个机器上只登记一个工作区「小易 · 委派任务区」，每条任务仍占自己的 `task-<任务号前八位>/` 子目录；主人点名已有工作区时，DSH 车道直接在该工作区根目录新建会话。会话标题为「小易委派」加任务号前八位。QQ 首先用小易的人格播报执行情况（能否执行、已接单排队或已开始执行）和任务号，再在结果回来时用人格播报；结果较长时保留原始正文，避免技术细节被改写。任务需要批准或回答问题时，在桌面处理。QQ 消息去重和任务状态存在测试进程内，任务结果保留一小时。宿主重启后，可从桌面会话查看已存内容。
 
 ## 执行车道
 
 桥接层按任务选择一条或两条车道，执行端互不代调：
 
 - `codex`：Codex CLI 在独立任务目录中完整制作、写入和验收；没有 DSH 回退。
-- `dsh`：DSH 使用当前 profile 的默认模型完整制作；成员会话不再暴露 Codex 工具。主人点名已有工作区（如「在 SIMDM 工作区」）时，DSH 会话直接运行在该工作区根目录，不再套 `task-*` 隔离目录；未点名时仍在隔离任务目录中运行。
+- `dsh`：DSH 使用当前 profile 的默认模型完整制作；成员会话不再暴露 Codex 工具。主人点名已有工作区（如「在 SIMDM 工作区」）时，DSH 会话直接运行在该工作区根目录，不再套 `task-*` 隔离目录；未点名时统一运行在共用的「委派任务区」，不再每单新建工作区。
 - `both`：Codex 和 DSH 在同一任务的两个独立子目录中同时制作，结果合并回传。一条失败不会静默转给另一条。
 
 模型不在代码里写死：默认使用各 profile 的默认模型；用户在自然语言里点名模型时，路由层把 Codex 模型提示和 DSH 模型提示分别交给对应车道。
@@ -97,6 +97,14 @@ node patch-qqbot.mjs --check --only=owner-dsh-bridge
             name: "/absolute/private/member-preset.mjs"
 ```
 
+## 私聊里需要工具的活自动派给任务会话
+
+私聊只承担聊天，需要动工具才能完成的委托自动拆到独立的 DSH 任务会话，跑完再把结果回填到聊天历史：
+
+- **识别**（`qq-work.mjs`）：代码/文件/命令（`kind=repo`）、查资料/抓网页（`research`）、图片视频 PPT 文档（`media`）。纯聊天、问概念、只是看图、问记忆和关系不接管；拿不准时用一次低推理模型判断。
+- **派单**：确定性识别优先；`repo` 类没点工作区时会先问「在哪个工作区」，`research` / `media` 直接落在主人默认工作区（未点名工作区时是共用「委派任务区」里的 `task-xxxx/dsh` 子目录，只登记一个 DSH 工作区）。
+- **结果回填**：任务结束后 `qq.js` 的 `injectTaskResult` 以 `user/message`（`source.kind=qqbot:task-result`）写回对应私聊会话；同一任务只写一次，失败不影响结果消息的送达。这样「刚才那个任务怎么样」「接着再改一下」不用重讲一遍。
+
 ## 主人私聊操作现有 DSH 会话
 
 - 「小易，看一下当前在推进的任务对话」，或 `/dsh list [SIMDM]`；优先列出运行中的会话，没有运行中时列出近 24 小时活跃的会话，并带最近一条回复摘要。
@@ -117,3 +125,25 @@ node patch-qqbot.mjs --check --only=owner-dsh-bridge
 桌面 Host 需指向与 QQ 相同的 profile。设置桥接 Host 的 `qqProfile` 和 `qq.json` 的 `qqProfile`，部署 `personal-access.mjs`、`personal-profile.mjs`，并把同仓库已有的 `qqbot-patches/profile-document-reader.js` 安装为同目录的 `profile-documents.mjs`。控制面板的「工作技能」页在 profile 的 `role-skills` 中识别 `id: owner-dsh, scope: personal, kind: access` 条目。
 
 桌面热更新时，把新版 Host 及其本地依赖放在一个新目录，并用新的插件条目 ID 指向该入口。这样桌面不会继续使用同路径下缓存的旧模块。工作区和监听数据库仍由桥接 socket 所在目录定位。
+
+## 总管：常驻监管工作区
+
+`steward.mjs` 是一个确定性的常驻调度器：主人把工作区交给她盯着，没有会话在跑、安静足够久后，自动新建一轮 DSH 会话，跑完汇报，失败暂停并请求拍板。
+
+- QQ 私聊 / 桌宠聊天自然语言入口：`qq-steward.mjs`
+- 桥接 HTTP：`/steward/*`（订单、运行、通知、决策）
+- 安装与使用：[`STEWARD.md`](./STEWARD.md)
+- 设计与路线图：[`docs/DSH-总管-设计.md`](../../docs/DSH-总管-设计.md)
+
+## 任务中心：所有工作区的进度与完成通知
+
+`task-center.mjs` 扫描所有已登记工作区的普通会话，读取 Timeline 任务树进度，任务完成时落通知；
+QQ 侧 `qq-task-center.mjs` 提供「任务总览 / 任务详情 / 继续推进」和通知轮询。
+
+- 桥接 HTTP：`/tasks/overview`、`/tasks/continue`、`/tasks/notifications`、`/tasks/ack`、`/tasks/tick`
+- 跳过总管轮次（`总管 · …`）和 QQ 派单任务（`小易委派 …`），它们已有自己的结果通知
+- 只走主人私聊；桌面 DSH 关闭时不巡检
+
+```bash
+node scripts/install-steward.mjs --apply --restart --verify
+```

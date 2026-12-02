@@ -1,13 +1,16 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, lstat, mkdir, readFile, readdir, realpath, unlink } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, readdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
+import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { createAccess, wireIdentity } from './access.mjs';
 import { memberPreset, memberWorkspacePath, registerMemberTools } from './member-files.mjs';
 import { createOwnerSessions } from './owner-sessions.mjs';
+import { createSteward, StewardError } from './steward.mjs';
+import { createTaskCenter, TaskCenterError } from './task-center.mjs';
 import { personalAccessForProfile } from './personal-profile.mjs';
 
 export const name = 'qqbot-owner-dsh';
@@ -26,17 +29,32 @@ export function taskDirectories(directory, id) {
   return { base, codex: join(base, 'codex'), dsh: join(base, 'dsh') };
 }
 
+/** 主人没点名工作区时，所有委派共用的那一个任务区目录名（也是 DSH 工作区标题的一部分）。 */
+export const delegationAreaName = '委派任务区';
+
+/**
+ * 未点名工作区的委派统一落在这一个目录里，只注册一个 DSH 工作区，
+ * 每条任务仍占自己的 task-xxxx/ 子目录，清理时按子目录删即可。
+ */
+export function delegationArea(bridgeDir) {
+  return join(bridgeDir, delegationAreaName);
+}
+
 /**
  * 主人点名已有 DSH 工作区时，DSH 车道直接跑在该工作区根目录；
- * 未点名工作区的主人的默认任务仍落在 task-xxx/dsh 隔离目录，成员也保持隔离。
+ * 没点名时主人任务落在共用的「委派任务区」，只建一个工作区，不再每单新建；
+ * 成员仍保持各自隔离目录。
  * 附件始终落在 task-xxx/dsh/input，避免把仓库根目录当附件暂存区。
  */
-export function ownerLaneWorkspace(selected, directory, lanes) {
+export function ownerLaneWorkspace(selected, directory, lanes, sharedRoot) {
   const root = selected?.owner === true
     && typeof selected.workspacePath === 'string' && selected.workspacePath !== '';
+  const shared = !root && selected?.owner === true
+    && typeof sharedRoot === 'string' && sharedRoot !== '';
   return {
     root,
-    dsh: root ? directory : selected?.owner === true ? lanes.dsh : directory,
+    shared,
+    dsh: root ? directory : shared ? sharedRoot : selected?.owner === true ? lanes.dsh : directory,
     attachments: root || selected?.owner === true ? lanes.dsh : directory,
   };
 }
@@ -91,19 +109,80 @@ function defaultSelection(ctx) {
   return undefined;
 }
 
+const workspaceStop = /(?:这个|那个|当前|我的|自己|同一|原|该|所有|全部|每个|各个|别的|其他)/u;
+
+const cleanWorkspaceName = value => String(value ?? '')
+  .replace(/^[「“"'《【]+|[」”"'》】]+$/gu, '')
+  .replace(/的$/u, '')
+  .trim();
+
+function workspaceAliases(item) {
+  const path = typeof item?.path === 'string' ? item.path : '';
+  const title = typeof item?.title === 'string' ? item.title : '';
+  return [title, path, basename(path), title.replace(/(?:工作区|项目|工程|仓库)$/u, '')]
+    .filter(value => typeof value === 'string' && value.trim())
+    .map(value => value.trim().toLocaleLowerCase());
+}
+
+/**
+ * 任务正文里能看出来的工作区线索：「在 X 项目/工作区/工程/仓库」。
+ * 返回原样字符串，交给 findWorkspace 解析；解析不了再让主人补名字。
+ */
+export function workspaceHintFromText(text) {
+  const value = String(text ?? '');
+  const named = /(?:在|去|到|进|打开|用|给|把|对)\s*[「“"'《【]?([^，,。；;：:」”"'》】\n]{1,40}?)[」”"'》】]?\s*(?:的)?\s*(?:工作区|项目|工程|仓库)/u.exec(value)?.[1];
+  const cleaned = cleanWorkspaceName(named);
+  return cleaned && !workspaceStop.test(cleaned) ? cleaned : undefined;
+}
+
+/**
+ * 任务正文里直接写了某个工作区路径（含空格的项目名也认）。
+ * 取最长的那个路径，避免父目录抢走子工作区。
+ */
+export function workspacePathInText(items, text) {
+  const haystack = String(text ?? '').replace(/^~(?=\/)/u, homedir()).toLocaleLowerCase();
+  return (Array.isArray(items) ? items : [])
+    .filter(item => typeof item.path === 'string' && item.path.length > 1)
+    .filter(item => haystack.includes(item.path.replace(/\/+$/u, '').toLocaleLowerCase()))
+    .sort((a, b) => b.path.length - a.path.length)[0];
+}
+
+async function findWorkspaceByText(workspaces, text, signal) {
+  const stream = workspaces.follow(signal)[Symbol.asyncIterator]();
+  try {
+    const frame = await stream.next();
+    const items = frame.value?.type === 'baseline' ? frame.value.value?.items ?? [] : [];
+    return workspacePathInText(items, text);
+  } finally { await stream.return?.(); }
+}
+
 async function findWorkspace(workspaces, llm, requested, signal, selection) {
   if (typeof requested !== 'string' || !requested.trim()) return;
   const stream = workspaces.follow(signal)[Symbol.asyncIterator]();
   try {
     const frame = await stream.next();
     const items = frame.value?.type === 'baseline' ? frame.value.value?.items ?? [] : [];
-    const wanted = requested.trim().toLocaleLowerCase();
-    const exact = items.filter(item => [item.title, item.path, basename(item.path ?? '')]
-      .some(value => typeof value === 'string' && value.trim().toLocaleLowerCase() === wanted));
+    const wanted = cleanWorkspaceName(requested).toLocaleLowerCase();
+    if (!wanted) return;
+    // 「机器人项目」「QQ 机器人工作区」去掉后缀再比一次，主人不用背准确名字。
+    const bare = wanted.replace(/(?:工作区|项目|工程|仓库)$/u, '').trim();
+    const exact = items.filter(item => workspaceAliases(item)
+      .some(alias => alias === wanted || (bare.length > 1 && alias === bare)));
     if (exact.length === 1) return exact[0];
-    const words = wanted.split(/[^\p{L}\p{N}_-]+/u).filter(word => word.length > 1);
+    // 主人直接给了工作区里的路径：按最长前缀认领，避免再问一遍「哪个工作区」。
+    if (wanted.startsWith('/')) {
+      const inside = items
+        .filter(item => typeof item.path === 'string' && item.path)
+        .filter(item => {
+          const root = item.path.replace(/\/+$/u, '').toLocaleLowerCase();
+          return root && (wanted === root || wanted.startsWith(`${root}/`));
+        })
+        .sort((a, b) => b.path.length - a.path.length);
+      if (inside.length) return inside[0];
+    }
+    const words = (bare.length > 1 ? bare : wanted).split(/[^\p{L}\p{N}_-]+/u).filter(word => word.length > 1);
     const fuzzy = items.map(item => {
-      const haystack = [item.title, item.path, basename(item.path ?? '')].join(' ').toLocaleLowerCase();
+      const haystack = workspaceAliases(item).join(' ');
       return { item, score: words.filter(word => haystack.includes(word)).length };
     }).filter(entry => entry.score > 0).sort((a, b) => b.score - a.score);
     if (fuzzy.length && fuzzy[0].score > (fuzzy[1]?.score ?? 0)) return fuzzy[0].item;
@@ -122,8 +201,51 @@ async function findWorkspace(workspaces, llm, requested, signal, selection) {
 }
 
 function publicJob(job) {
-  const { id, sessionId, status, result, progress, files, error } = job;
-  return { id, sessionId, status, result, progress, files: files ?? [], error };
+  const { id, sessionId, status, result, progress, files, error, workspaceTitle } = job;
+  return { id, sessionId, status, result, progress, files: files ?? [], error, ...(workspaceTitle && { workspaceTitle }) };
+}
+
+function assistantTextFrom(records) {
+  for (let index = (records?.length ?? 0) - 1; index >= 0; index -= 1) {
+    const frame = records[index];
+    const event = frame?.type === 'event' ? frame.event : frame;
+    if (event?.type !== 'assistant/message' || event.data?.interrupted) continue;
+    const content = Array.isArray(event.data?.message?.content) ? event.data.message.content : [];
+    const text = content.filter(part => part.type === 'text').map(part => part.text).join('').trim();
+    if (text) return text;
+  }
+  return '';
+}
+
+async function latestJobView(sessions, job, signal) {
+  if (!job?.sessionId) return { job: publicJob(job), latest: null };
+  try {
+    const page = await sessions.events({
+      address: { kind: 'session', sessionId: job.sessionId }, maxMessages: 24,
+    }, signal);
+    const records = page.records ?? [];
+    let assistant;
+    let user;
+    let seq = 0;
+    let at = 0;
+    for (const frame of records) {
+      const event = frame?.type === 'event' ? frame.event : frame;
+      const content = Array.isArray(event?.data?.message?.content)
+        ? event.data.message.content.filter(part => part.type === 'text').map(part => part.text).join('').trim()
+        : '';
+      if (!content) continue;
+      if (event.type === 'assistant/message' && !event.data?.interrupted) {
+        assistant = content;
+        seq = event.seq;
+        at = event.time;
+      } else if (event.type === 'user/message') {
+        user = content;
+      }
+    }
+    return { job: publicJob(job), latest: assistant ? { assistant, user, seq, at } : null };
+  } catch {
+    return { job: publicJob(job), latest: null };
+  }
 }
 
 async function runJob(job, sessions, workspaceId, text, signal, agentPreset, options = {}) {
@@ -261,6 +383,17 @@ async function runCodex(job, directory, text, signal, model, runner) {
   }
 }
 
+async function readJsonBody(req, limit = 16_384) {
+  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) return;
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    if ((size += chunk.length) > limit) return;
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks)); } catch { return undefined; }
+}
+
 async function readTask(req) {
   if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) return;
   let size = 0;
@@ -379,16 +512,208 @@ export async function apply(ctx, config = {}) {
   const codexRunner = typeof config.codexRunner === 'function' ? config.codexRunner : undefined;
   const lifetime = new AbortController();
   const jobs = new Map();
+  const jobsFile = join(bridgeDir, 'jobs-state.json');
+  const saveJobs = async () => {
+    try {
+      const snapshot = [...jobs.values()]
+        .filter(job => job?.id && jobIdPattern.test(job.id))
+        .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
+        .slice(-64)
+        .map(job => ({
+          id: job.id, principal: job.principal, workspace: job.workspace,
+          workspaceTitle: job.workspaceTitle, group: job.group, status: job.status,
+          sessionId: job.sessionId, result: job.result, error: job.error,
+          createdAt: job.createdAt, settledAt: job.settledAt, progress: job.progress,
+        }));
+      await writeFile(jobsFile, JSON.stringify({ savedAt: Date.now(), jobs: snapshot }), { mode: 0o600 });
+    } catch { /* 会话状态落盘失败不能影响任务本身 */ }
+  };
+  try {
+    const stored = JSON.parse(await readFile(jobsFile, 'utf8'));
+    const cutoff = Date.now() - 60 * 60_000;
+    for (const job of stored?.jobs ?? []) {
+      if (!job?.id || !jobIdPattern.test(job.id)) continue;
+      if (job.settledAt && job.settledAt < cutoff) continue;
+      jobs.set(job.id, {
+        ...job,
+        status: ['queued', 'running', 'cancelling'].includes(job.status) ? 'failed' : job.status,
+        ...( ['queued', 'running', 'cancelling'].includes(job.status)
+          ? { error: '桌面进程重启，任务状态待确认', settledAt: job.settledAt ?? Date.now() } : {}),
+      });
+    }
+  } catch { /* 第一次运行没有状态文件 */ }
   const groupIdentities = new Map();
   const ownerSessions = createOwnerSessions({
     workspaces, sessions, agents: ctx.get('agents'), dbPath: join(bridgeDir, 'watched-turns.sqlite'),
     lifetime: lifetime.signal, loadAccess, logger: ctx.logger,
     ownWorkspace: principal => memberWorkspacePath(membersRoot, principal),
   });
+  const notifyDesktop = async payload => {
+    const url = config.stewardNotifyUrl
+      ?? process.env.QQBOT_STEWARD_NOTIFY_URL
+      ?? 'http://127.0.0.1:7792/notify';
+    try {
+      await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(900),
+      });
+    } catch { /* 小易没开时静默，不能影响调度 */ }
+  };
+  const steward = config.steward === false ? undefined : createSteward({
+    dbPath: config.stewardDb ?? join(bridgeDir, 'steward.sqlite'),
+    sessionController: sessions,
+    workspaceController: workspaces,
+    agents: ctx.get('agents'),
+    logger: ctx.logger,
+    config: {
+      tickMs: config.stewardTickMs ?? 60_000,
+      maxConcurrentRuns: config.stewardMaxConcurrentRuns ?? 1,
+      ...(Array.isArray(config.stewardAutoApproveTools) && { autoApproveTools: config.stewardAutoApproveTools }),
+    },
+    notify: async payload => {
+      await notifyDesktop(payload);
+    },
+  });
+  if (steward && config.stewardAutoStart !== false) steward.start();
+  // 任务中心：所有工作区的任务进度、完成通知与「继续」入口。
+  // 总管轮次和已经由 QQ 派单的任务自己有结果通知，这里跳过，避免重复播报。
+  const taskCenter = config.taskCenter === false ? undefined : createTaskCenter({
+    dbPath: config.taskCenterDb ?? join(bridgeDir, 'task-center.sqlite'),
+    sessions,
+    workspaces,
+    notify: async payload => {
+      await notifyDesktop(payload);
+    },
+    logger: ctx.logger,
+    owner: async () => (await loadAccess()).recipients?.()[0]?.principal,
+    exclude: sessionId => Boolean(steward?.owns(sessionId)
+      || [...jobs.values()].some(job => job.sessionId === sessionId)),
+    config: { tickMs: config.taskCenterTickMs ?? 15_000 },
+  });
+  if (taskCenter) taskCenter.start();
+  const offApproval = steward && ctx.on ? ctx.on('approval/request', (request, next) => {
+    try {
+      const sessionId = request?.agent?.id;
+      if (!steward.owns(sessionId)) return next();
+      const toolName = String(request?.toolName ?? '');
+      if (steward.shouldAutoApprove(sessionId, toolName)) {
+        steward.recordAutoApproval(sessionId, toolName, request?.reason);
+        return 'allowed-once';
+      }
+      steward.noteApproval(sessionId, toolName, request?.reason);
+    } catch { /* 审批通知失败不能改变审批本身 */ }
+    return next();
+  }) : undefined;
+  const offQuestion = steward && ctx.on ? ctx.on('user-questions/request', (request, next) => {
+    try {
+      if (steward.owns(request?.agent?.id)) steward.noteQuestion(request.agent.id, request?.questions);
+    } catch { /* 同上 */ }
+    return next();
+  }) : undefined;
+
   const server = createServer({ requestTimeout: 5000 }, async (req, res) => {
     const respond = (status, body) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
     try {
       if (req.method === 'GET' && req.url === '/health') return respond(200, { status: 'ready' });
+      if (taskCenter && req.url?.startsWith('/tasks/')) {
+        const actor = wireIdentity(req.headers);
+        const identity = (await loadAccess()).identify(actor);
+        if (!identity?.owner) return respond(403, { error: 'forbidden' });
+        const owner = identity.principal;
+        const path = new URL(req.url, 'http://127.0.0.1').pathname;
+        try {
+          if (req.method === 'GET' && path === '/tasks/overview') {
+            return respond(200, await taskCenter.overview());
+          }
+          if (req.method === 'GET' && path === '/tasks/status') {
+            return respond(200, { status: 'ok', ...taskCenter.lastTick() });
+          }
+          if (req.method === 'GET' && path === '/tasks/notifications') {
+            return respond(200, { status: 'ok', notices: taskCenter.notifications(owner) });
+          }
+          if (req.method === 'POST' && path === '/tasks/ack') {
+            const body = await readJsonBody(req);
+            if (!body?.id) return respond(400, { error: 'invalid-body' });
+            return respond(200, taskCenter.ack(owner, body.id));
+          }
+          if (req.method === 'POST' && path === '/tasks/continue') {
+            const body = await readJsonBody(req);
+            if (!body || (body.target !== undefined && typeof body.target !== 'string')
+              || (body.text !== undefined && (typeof body.text !== 'string' || body.text.length > 3000))) {
+              return respond(400, { error: 'invalid-body' });
+            }
+            return respond(200, {
+              status: 'ok',
+              task: await taskCenter.continueTask({ target: body.target, text: body.text }),
+            });
+          }
+          if (req.method === 'POST' && path === '/tasks/tick') {
+            return respond(200, { status: 'ok', tick: await taskCenter.tick(), lastTick: taskCenter.lastTick() });
+          }
+          return respond(404, { error: 'not-found' });
+        } catch (error) {
+          if (error instanceof TaskCenterError) {
+            return respond(400, { error: error.code, message: error.message, ...error.details });
+          }
+          ctx.logger?.warn?.('task-center route failed: %s', error?.message ?? error);
+          return respond(500, { error: 'host-error' });
+        }
+      }
+      if (steward && req.url?.startsWith('/steward/')) {
+        const actor = wireIdentity(req.headers);
+        const identity = (await loadAccess()).identify(actor);
+        if (!identity?.owner) return respond(403, { error: 'forbidden' });
+        const owner = identity.principal;
+        const path = new URL(req.url, 'http://127.0.0.1').pathname;
+        try {
+          if (req.method === 'GET' && path === '/steward/status') {
+            const snapshot = await steward.snapshot(owner);
+            return respond(200, { status: 'ok', ...snapshot, brief: await steward.brief(owner) });
+          }
+          if (req.method === 'GET' && path === '/steward/orders') {
+            return respond(200, { status: 'ok', orders: steward.list(owner), decisions: steward.decisions(owner) });
+          }
+          if (req.method === 'POST' && path === '/steward/orders') {
+            const body = await readJsonBody(req);
+            if (!body) return respond(400, { error: 'invalid-body' });
+            return respond(200, { status: 'ok', order: await steward.create(owner, body) });
+          }
+          const control = /^\/steward\/orders\/([a-z0-9]{8})\/(pause|resume|cancel)$/u.exec(path);
+          if (req.method === 'POST' && control) {
+            return respond(200, { status: 'ok', order: steward.control(owner, control[1], control[2]) });
+          }
+          if (req.method === 'GET' && path === '/steward/runs') {
+            const limit = Number(new URL(req.url, 'http://127.0.0.1').searchParams.get('limit')) || 10;
+            return respond(200, { status: 'ok', runs: steward.runs(owner, limit) });
+          }
+          if (req.method === 'GET' && path === '/steward/notifications') {
+            return respond(200, { status: 'ok', notices: steward.notifications(owner) });
+          }
+          if (req.method === 'POST' && path === '/steward/ack') {
+            const body = await readJsonBody(req);
+            if (!body?.id) return respond(400, { error: 'invalid-body' });
+            return respond(200, steward.ack(owner, body.id));
+          }
+          if (req.method === 'POST' && path === '/steward/decide') {
+            const body = await readJsonBody(req);
+            if (!body?.id || typeof body.answer !== 'string') return respond(400, { error: 'invalid-body' });
+            return respond(200, { status: 'ok', decision: steward.decide(owner, body.id, body.answer) });
+          }
+          if (req.method === 'GET' && path === '/steward/brief') {
+            return respond(200, { status: 'ok', brief: await steward.brief(owner) });
+          }
+          if (req.method === 'POST' && path === '/steward/tick') {
+            return respond(200, { status: 'ok', tick: await steward.tick(), lastTick: steward.lastTick() });
+          }
+          return respond(404, { error: 'not-found' });
+        } catch (error) {
+          if (error instanceof StewardError) return respond(400, { error: error.code, message: error.message, ...error.details });
+          ctx.logger?.warn?.('steward route failed: %s', error?.message ?? error);
+          return respond(500, { error: 'host-error' });
+        }
+      }
       if (personal && req.method === 'GET' && req.url?.startsWith('/owner/group-identity')) {
         const actor = wireIdentity(req.headers);
         const prefix = '/owner/group-identity/';
@@ -426,6 +751,49 @@ export async function apply(ctx, config = {}) {
         const { code, body } = await ownerSessions.route(req, req.url);
         return respond(code, body);
       }
+      // 跟任务对话：/jobs/latest 找最近一条；/jobs/:id/say 追加一句话；
+      // /jobs/:id/latest 读任务最近一次回复。
+      if (req.url === '/jobs/latest' && req.method === 'GET') {
+        const access = await loadAccess();
+        const identity = access.identify(wireIdentity(req.headers));
+        if (!identity?.owner) return respond(403, { error: 'forbidden' });
+        const own = [...jobs.values()]
+          .filter(job => job.principal === identity.principal)
+          .sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0));
+        return respond(200, { status: 'ok', job: own[0] ? publicJob(own[0]) : null });
+      }
+      const jobChat = /^\/jobs\/([a-f0-9]{24})\/(say|latest)$/u.exec(req.url ?? '');
+      if (jobChat) {
+        const access = await loadAccess();
+        const identity = access.identify(wireIdentity(req.headers));
+        if (!identity?.owner) return respond(403, { error: 'forbidden' });
+        const job = jobs.get(jobChat[1]);
+        if (!job || job.principal !== identity.principal) return respond(404, { error: 'not-found' });
+        if (jobChat[2] === 'latest') {
+          const view = await latestJobView(sessions, job, AbortSignal.timeout(4000));
+          return respond(200, { status: 'ok', ...view });
+        }
+        if (req.method !== 'POST') return respond(405, { error: 'method' });
+        if (!job.sessionId) return respond(409, { error: 'not-started' });
+        const body = await readJsonBody(req, 8_192);
+        const text = typeof body?.text === 'string' ? body.text.trim() : '';
+        if (!text || text.length > 3000) return respond(400, { error: 'invalid-text' });
+        // 用最近一页事件的 cursor 作为「说话前」的边界，而不是 state.cursor：
+        // state.cursor 是会话状态游标，和事件 seq 不是同一个计数，拿它比较会误把旧回复当新回复。
+        const beforePage = await sessions.events({
+          address: { kind: 'session', sessionId: job.sessionId }, maxMessages: 1,
+        }, AbortSignal.timeout(4000)).catch(() => undefined);
+        const beforeSeq = beforePage?.cursor
+          ?? (await sessions.state({ sessionId: job.sessionId }, AbortSignal.timeout(4000)).catch(() => ({}))).cursor
+          ?? 0;
+        await sessions.prompt({
+          requestId: `qqbot-say-${randomBytes(6).toString('hex')}`,
+          sessionId: job.sessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        }, AbortSignal.timeout(4000));
+        return respond(202, { status: 'ok', accepted: true, beforeSeq });
+      }
       const [, resource, id] = (req.url ?? '').split('/');
       if (resource !== 'jobs' || !jobIdPattern.test(id ?? '') || req.url !== `/jobs/${id}`) {
         return respond(404, { error: 'not-found' });
@@ -445,17 +813,31 @@ export async function apply(ctx, config = {}) {
         sessions.cancel({ sessionId: existing.sessionId });
         existing.status = 'cancelling';
         existing.canCancel = false;
+        void saveJobs();
         return respond(200, publicJob(existing));
       }
       if (req.method !== 'PUT') return respond(405, { error: 'method' });
       const task = await readTask(req).catch(() => undefined);
       if (!task) return respond(400, { error: 'invalid-task' });
-      let selected = access.workspace(identity, task.workspace);
-      if (!selected && identity.owner && task.workspace) {
-        const target = await findWorkspace(workspaces, llm, task.workspace, AbortSignal.timeout(3500), defaultModel);
+      const requested = typeof task.workspace === 'string' ? task.workspace.trim() : '';
+      let selected = requested ? access.workspace(identity, requested) : undefined;
+      if (!selected && identity.owner) {
+        // 没点名工作区时，从任务正文里的路径或项目名推一次；推不出再落主人默认目录。
+        // 推断是尽力而为：工作区列表读不到时不能把整条任务挡下来。
+        const signal = AbortSignal.timeout(3500);
+        const attempt = async operation => {
+          try { return await operation(); } catch { return undefined; }
+        };
+        const target = requested
+          ? await attempt(() => findWorkspace(workspaces, llm, requested, signal, defaultModel))
+          : (await attempt(() => findWorkspaceByText(workspaces, task.text, signal)))
+            ?? (await attempt(() => findWorkspace(workspaces, llm, workspaceHintFromText(task.text), signal, defaultModel)));
         if (target) selected = { ...identity, workspace: target.title, workspacePath: target.path };
       }
-      if (!selected) return respond(403, { error: 'forbidden' });
+      if (!selected) {
+        if (!requested) selected = identity;
+        else return respond(identity.owner ? 400 : 403, { error: identity.owner ? 'workspace-unresolved' : 'forbidden' });
+      }
       const cutoff = Date.now() - 60 * 60_000;
       for (const [key, job] of jobs) if (job.settledAt < cutoff) jobs.delete(key);
       const latest = jobs.get(id);
@@ -463,8 +845,12 @@ export async function apply(ctx, config = {}) {
       if ([...jobs.values()].some(job => active(job) && job.workspace === selected.principal) || jobs.size >= 128) {
         return respond(409, { error: 'busy' });
       }
-      const job = { id, principal: identity.principal, workspace: selected.principal, group: jobGroup, status: 'queued' };
+      const job = {
+        id, principal: identity.principal, workspace: selected.principal,
+        workspaceTitle: selected.workspace, group: jobGroup, status: 'queued', createdAt: Date.now(),
+      };
       jobs.set(id, job);
+      void saveJobs();
       const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(config.jobTimeoutMs ?? defaultJobTimeoutMs)]);
       void (async () => {
         let directory = selected.workspacePath ?? workspace;
@@ -480,14 +866,22 @@ export async function apply(ctx, config = {}) {
           }
           preset = memberPreset;
         }
-        const lanes = taskDirectories(directory, id);
+        // 主人没点名工作区时，所有委派共用同一个「委派任务区」，只注册一个 DSH 工作区；
+        // 点名了工作区就还是跑在仓库根目录，成员仍各自隔离。
+        const sharedRoot = selected.owner && !selected.workspacePath
+          ? (typeof config.delegationWorkspace === 'string' && config.delegationWorkspace.trim()
+            ? config.delegationWorkspace.trim()
+            : delegationArea(bridgeDir))
+          : undefined;
+        if (sharedRoot) await mkdir(sharedRoot, { recursive: true, mode: 0o700 });
+        const lanes = taskDirectories(sharedRoot ?? directory, id);
         await mkdir(lanes.base, { recursive: true, mode: 0o700 });
-        const lane = ownerLaneWorkspace(selected, directory, lanes);
+        const lane = ownerLaneWorkspace(selected, directory, lanes, sharedRoot);
         const dshWorkspace = lane.dsh;
-        const dshRelative = relative(directory, lanes.dsh);
+        const dshRelative = relative(dshWorkspace, lanes.dsh);
         const codexInputs = task.backend === 'dsh' ? [] : await stageAttachments(task.attachments, lanes.codex, attachmentRoot);
         const dshInputs = task.backend === 'codex' ? [] : await stageAttachments(task.attachments, lane.attachments, attachmentRoot);
-        const dshInputRefs = lane.root ? dshInputs.map(ref => `${dshRelative}/${ref}`) : dshInputs;
+        const dshInputRefs = lane.root || lane.shared ? dshInputs.map(ref => `${dshRelative}/${ref}`) : dshInputs;
         const inputPrompt = (label, refs) => refs.length
           ? [`【${label}】`, '用户随消息提供的图片已复制到当前任务工作区。请直接使用这些相对路径，不要猜测或重新下载。', ...refs.map(ref => `- ${ref}`)].join('\n')
           : '';
@@ -509,14 +903,18 @@ export async function apply(ctx, config = {}) {
           '不要调用 Codex，也不要把制作交给 Codex。',
           lane.root
             ? `当前工作区是「${selected.workspace}」的根目录，直接在这里操作，不要切换到 task-* 子目录。测试和命令都在仓库根目录执行；报告直接回复正文，如需回传文件请写入 ${dshRelative}/。`
-            : selected.owner ? '所有成品写入当前工作区。' : `所有成品写入当前工作区的 ${dshRelative}/ 目录。`,
+            : lane.shared
+              ? `没有点名工作区的委派都落在同一个「${delegationAreaName}」里，这条任务的目录是 ${dshRelative}/；所有成品写进这个目录，不要写到任务区根目录，也不要写进别的 task-* 目录。`
+              : selected.owner ? '所有成品写入当前工作区。' : `所有成品写入当前工作区的 ${dshRelative}/ 目录。`,
         ].join('\n');
         const runDshLane = async targetJob => {
           await mkdir(lanes.dsh, { recursive: true, mode: 0o700 });
           const { workspace: { workspaceId }, created } = await workspaces.create({ path: dshWorkspace });
           if (created && !lane.root) await workspaces.rename({
             workspaceId,
-            title: selected.owner ? `小易 · ${id.slice(0, 8)}` : `小易 · ${selected.workspace}`,
+            title: selected.owner
+              ? (lane.shared ? `小易 · ${delegationAreaName}` : `小易 · ${id.slice(0, 8)}`)
+              : `小易 · ${selected.workspace}`,
           });
           signal.throwIfAborted();
           await runJob(targetJob, sessions, workspaceId, dshText, signal, preset, { model: task.dshModel, ctx });
@@ -566,7 +964,7 @@ export async function apply(ctx, config = {}) {
         job.status = signal.aborted ? 'timed-out' : 'failed';
         job.error = error.message;
         if (!signal.aborted) ctx.logger?.warn?.('owner DSH job failed (%s)', id);
-      }).finally(() => { job.settledAt = Date.now(); });
+      }).finally(() => { job.settledAt = Date.now(); void saveJobs(); });
       return respond(202, publicJob(job));
     } catch {
       if (!res.headersSent) respond(500, { error: 'host-error' });
@@ -577,6 +975,10 @@ export async function apply(ctx, config = {}) {
     lifetime.abort();
     server.close();
     ownerSessions.close();
+    steward?.close();
+    taskCenter?.close();
+    if (typeof offApproval === 'function') offApproval();
+    if (typeof offQuestion === 'function') offQuestion();
     personal?.close();
   };
   ctx.on('dispose', dispose);
